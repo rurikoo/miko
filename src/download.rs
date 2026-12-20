@@ -5,19 +5,13 @@ use gpapi::Gpapi;
 use gpapi::error::ErrorKind as GpapiErrorKind;
 use tokio::runtime::Runtime;
 
-use crate::arch::Arch;
 use crate::auth::fetch_public_dispenser_auth;
 use crate::device::{DeviceSource, ResolvedDevice, resolve_device};
 use crate::error::map_gpapi_error;
 
 /// Downloads package into specific directory
-pub fn download_apk(
-    package: &str,
-    source: DeviceSource,
-    arch: Option<Arch>,
-    out_dir: &Path,
-) -> Result<()> {
-    let device = resolve_device(source, arch)?;
+pub fn download_apk(package: &str, source: DeviceSource<'_>, out_dir: &Path) -> Result<()> {
+    let device = resolve_device(source)?;
     let (email, token) = fetch_public_dispenser_auth()?;
     run_download(device, email, token, package, out_dir)
 }
@@ -29,16 +23,11 @@ fn run_download(
     package: &str,
     out_dir: &Path,
 ) -> Result<()> {
-    let props_path: Option<String> = device
-        .props_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned());
-
     let rt = Runtime::new().context("failed to create tokio runtime")?;
     rt.block_on(async {
-        let mut api = match &props_path {
-            Some(p) => Gpapi::from_device_properties_file(&device.profile, &email, p),
-            None => Gpapi::new(&device.profile, &email),
+        let mut api = match device.props_path.as_deref() {
+            Some(p) => Gpapi::from_device_properties_file(device.profile.as_str(), &email, p),
+            None => Gpapi::new(device.profile.as_str(), &email),
         };
         drop(device);
         api.set_auth_token(token);

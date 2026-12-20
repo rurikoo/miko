@@ -1,33 +1,63 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use crate::arch::Arch;
 use crate::properties::{TempFile, patch_platforms, validate_device_properties};
 
-/// Where the device profile comes from
+/// Built-in device profiles compiled into the pinned `gpapi` revision.
+pub(crate) const BUILTIN_PROFILES: &[&str] = &[
+    "bravia_vu2",
+    "google_kiwi_x86_64",
+    "hw_mate20",
+    "mi_a1",
+    "nk_drx",
+    "nothing_p1",
+    "op_8_pro",
+    "oppo_r17",
+    "poco_f1",
+    "px_9a",
+    "px_9_fold",
+    "px_tablet",
+    "rm_5i",
+    "rm_5_pro",
+    "rm_7",
+    "rm_note_12_4g",
+    "sm_a13_5g",
+    "sm_f34_5g",
+    "sm_j5_prime",
+    "sm_s20_plus",
+    "sm_s25u",
+    "xm_11a",
+    "xp_5_dual",
+];
+
+/// Where the device profile comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceSource<'a> {
-    /// A profile name compiled into gpapi, e.g. "px_9a"
+    /// A profile name compiled into `gpapi`, e.g. `"px_9a"`.
     Builtin(&'a str),
-    /// A device.properties file and the section to use
-    File { path: &'a Path, section: &'a str },
+    /// A `device.properties` file, the section to use, and an optional ABI override.
+    File {
+        path: &'a Path,
+        section: &'a str,
+        arch: Option<Arch>,
+    },
 }
 
-/// What gpapi needs to build its client
+/// Validated inputs ready to pass to `gpapi::Gpapi`.
 #[derive(Debug)]
 pub(crate) struct ResolvedDevice {
     pub(crate) profile: String,
-    pub(crate) props_path: Option<PathBuf>,
+    pub(crate) props_path: Option<String>,
     pub(crate) _temp: Option<TempFile>,
 }
 
-pub(crate) fn resolve_device(source: DeviceSource, arch: Option<Arch>) -> Result<ResolvedDevice> {
+pub(crate) fn resolve_device(source: DeviceSource<'_>) -> Result<ResolvedDevice> {
     match source {
         DeviceSource::Builtin(name) => {
-            if arch.is_some() {
-                bail!(
-                    "arch can only be applied to a device file, built-in profiles have fixed abis"
-                );
+            if !BUILTIN_PROFILES.contains(&name) {
+                bail!("unknown built-in device profile '{name}'");
             }
             Ok(ResolvedDevice {
                 profile: name.to_string(),
@@ -35,24 +65,45 @@ pub(crate) fn resolve_device(source: DeviceSource, arch: Option<Arch>) -> Result
                 _temp: None,
             })
         }
-        DeviceSource::File { path, section } => {
+        DeviceSource::File {
+            path,
+            section,
+            arch,
+        } => {
+            let path_utf8 = path.to_str().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "device properties path is not valid UTF-8: {}",
+                    path.display()
+                )
+            })?;
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read device properties {}", path.display()))?;
             validate_device_properties(&text, section)?;
 
+            // gpapi uses configparser::Ini::new(), which stores section names in lowercase.
+            let profile = section.trim().to_lowercase();
             match arch {
                 None => Ok(ResolvedDevice {
-                    profile: section.trim().to_lowercase(),
-                    props_path: Some(path.to_path_buf()),
+                    profile,
+                    props_path: Some(path_utf8.to_owned()),
                     _temp: None,
                 }),
                 Some(arch) => {
                     let patched = patch_platforms(&text, section, arch)?;
                     let tmp = TempFile::write_properties(&patched)?;
-                    let props_path = tmp.path().to_path_buf();
+                    let tmp_utf8 = tmp
+                        .path()
+                        .to_str()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "temporary properties path is not valid UTF-8: {}",
+                                tmp.path().display()
+                            )
+                        })?
+                        .to_owned();
                     Ok(ResolvedDevice {
-                        profile: section.trim().to_lowercase(),
-                        props_path: Some(props_path),
+                        profile,
+                        props_path: Some(tmp_utf8),
                         _temp: Some(tmp),
                     })
                 }
@@ -64,8 +115,8 @@ pub(crate) fn resolve_device(source: DeviceSource, arch: Option<Arch>) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::properties::TempFile;
     use std::fs;
+    use std::path::PathBuf;
 
     const VALID_SECTION_BODY: &str = "\
 Build.DEVICE=tegu
@@ -86,51 +137,55 @@ Build.ID=x
     }
 
     #[test]
-    fn builtin_without_arch_resolves() {
-        let d = resolve_device(DeviceSource::Builtin("px_9a"), None).unwrap();
-        assert_eq!(d.profile, "px_9a");
-        assert!(d.props_path.is_none());
-        assert!(d._temp.is_none());
+    fn all_builtin_profiles_resolve() {
+        for &profile in BUILTIN_PROFILES {
+            let d = resolve_device(DeviceSource::Builtin(profile)).unwrap();
+            assert_eq!(d.profile, profile);
+            assert!(d.props_path.is_none());
+            assert!(d._temp.is_none());
+        }
     }
 
     #[test]
-    fn builtin_with_arch_is_rejected_before_network() {
-        let err = resolve_device(DeviceSource::Builtin("px_9a"), Some(Arch::X86_64))
+    fn unknown_builtin_is_rejected_before_network() {
+        let err = resolve_device(DeviceSource::Builtin("not_a_real_device"))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("arch can only be applied to a device file"));
+        assert!(err.contains("unknown built-in device profile"));
     }
 
     #[test]
-    fn file_without_arch_uses_path_directly() {
-        let src = write_temp_src(&format!("[dev]\n{VALID_SECTION_BODY}"));
-        let d = resolve_device(
-            DeviceSource::File {
-                path: src.path(),
-                section: "dev",
-            },
-            None,
-        )
+    fn file_without_arch_uses_path_directly_and_lowercases_section() {
+        let src = write_temp_src(&format!("[Pixel_9a]\n{VALID_SECTION_BODY}"));
+        let d = resolve_device(DeviceSource::File {
+            path: src.path(),
+            section: "Pixel_9a",
+            arch: None,
+        })
         .unwrap();
-        assert_eq!(d.profile, "dev");
-        assert_eq!(d.props_path.as_deref(), Some(src.path()));
+        assert_eq!(d.profile, "pixel_9a");
+        assert_eq!(d.props_path.as_deref(), src.path().to_str());
         assert!(d._temp.is_none());
+
+        let _ = gpapi::Gpapi::from_device_properties_file(
+            d.profile.as_str(),
+            "user@example.com",
+            d.props_path.as_deref().unwrap(),
+        );
     }
 
     #[test]
     fn file_with_arch_writes_patched_temp_copy_and_drops_cleanly() {
         let src = write_temp_src(&format!("[dev]\n{VALID_SECTION_BODY}"));
         let tmp_path = {
-            let d = resolve_device(
-                DeviceSource::File {
-                    path: src.path(),
-                    section: "dev",
-                },
-                Some(Arch::X86_64),
-            )
+            let d = resolve_device(DeviceSource::File {
+                path: src.path(),
+                section: "dev",
+                arch: Some(Arch::X86_64),
+            })
             .unwrap();
 
-            let tmp = d.props_path.clone().unwrap();
+            let tmp = PathBuf::from(d.props_path.as_deref().unwrap());
             assert_eq!(d._temp.as_ref().map(TempFile::path), Some(tmp.as_path()));
             let written = fs::read_to_string(&tmp).unwrap();
             assert!(written.contains("Platforms=x86_64,x86"));
@@ -146,22 +201,35 @@ Build.ID=x
     #[test]
     fn two_patched_copies_get_different_paths() {
         let src = write_temp_src(&format!("[dev]\n{VALID_SECTION_BODY}"));
-        let a = resolve_device(
-            DeviceSource::File {
-                path: src.path(),
-                section: "dev",
-            },
-            Some(Arch::X86_64),
-        )
+        let a = resolve_device(DeviceSource::File {
+            path: src.path(),
+            section: "dev",
+            arch: Some(Arch::X86_64),
+        })
         .unwrap();
-        let b = resolve_device(
-            DeviceSource::File {
-                path: src.path(),
-                section: "dev",
-            },
-            Some(Arch::X86_64),
-        )
+        let b = resolve_device(DeviceSource::File {
+            path: src.path(),
+            section: "dev",
+            arch: Some(Arch::X86_64),
+        })
         .unwrap();
         assert_ne!(a.props_path, b.props_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_path_is_rejected() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let raw = Path::new(OsStr::from_bytes(b"/tmp/bad-\xff.properties"));
+        let err = resolve_device(DeviceSource::File {
+            path: raw,
+            section: "default",
+            arch: None,
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("UTF-8"));
     }
 }

@@ -40,8 +40,9 @@ fn downloads_app() {
                 let source = DeviceSource::File {
                     path: &file,
                     section: &section,
+                    arch: Some(arch),
                 };
-                if let Err(msg) = run_case(&package, source, Some(arch), &out, Some(abi)) {
+                if let Err(msg) = run_case(&package, source, &out, Some(abi)) {
                     failures.push(format!("{abi}: {msg}"));
                 }
             }
@@ -52,7 +53,7 @@ fn downloads_app() {
             let out = root.join(&profile);
             let source = DeviceSource::Builtin(&profile);
 
-            if let Err(msg) = run_case(&package, source, None, &out, expect.as_deref()) {
+            if let Err(msg) = run_case(&package, source, &out, expect.as_deref()) {
                 failures.push(format!("builtin {profile}: {msg}"));
             }
         }
@@ -73,14 +74,13 @@ fn downloads_app() {
 
 fn run_case(
     package: &str,
-    source: DeviceSource,
-    arch: Option<Arch>,
+    source: DeviceSource<'_>,
     out: &Path,
     expect_abi: Option<&str>,
 ) -> Result<(), String> {
     fs::create_dir_all(out).map_err(|e| format!("failed to create output dir: {e}"))?;
 
-    download_apk(package, source, arch, out).map_err(|e| format!("download failed: {e:#}"))?;
+    download_apk(package, source, out).map_err(|e| format!("download failed: {e:#}"))?;
 
     let abis = scan_abis(out)?;
     eprintln!("{}: native abis found: {:?}", out.display(), abis);
