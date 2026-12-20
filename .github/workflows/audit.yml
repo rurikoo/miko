@@ -11,8 +11,7 @@ on:
     branches: [main]
     paths: ["Cargo.lock", "deny.toml"]
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: audit-${{ github.ref }}
@@ -20,16 +19,6 @@ concurrency:
 
 jobs:
   advisories:
-    name: Cargo Deny (advisories)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-          persist-credentials: false
-
-      - name: Check advisories
-        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check advisories
+    uses: rurikoo/.github/.github/workflows/reusable-audit.yml@e3f76436badde74386835feb3210292b12ec3a3d # main
+    permissions:
+      contents: read
