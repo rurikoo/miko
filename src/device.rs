@@ -4,7 +4,6 @@ use crate::arch::Arch;
 use crate::error::{Error, Result};
 use crate::properties::{TempFile, patch_platforms, validate_device_properties};
 
-/// Built-in device profiles compiled into the pinned `gpapi` revision.
 pub(crate) const BUILTIN_PROFILES: &[&str] = &[
     "bravia_vu2",
     "google_kiwi_x86_64",
@@ -44,12 +43,22 @@ pub enum DeviceSource<'a> {
     },
 }
 
-/// Validated inputs ready to pass to `gpapi::Gpapi`.
 #[derive(Debug)]
 pub(crate) struct ResolvedDevice {
-    pub(crate) profile: String,
-    pub(crate) props_path: Option<String>,
-    pub(crate) _temp: Option<TempFile>,
+    profile: String,
+    props_path: Option<String>,
+    _temp: Option<TempFile>,
+}
+
+impl ResolvedDevice {
+    pub(crate) fn into_gpapi(self, email: &str) -> gpapi::Gpapi {
+        match self.props_path.as_deref() {
+            Some(path) => {
+                gpapi::Gpapi::from_device_properties_file(self.profile.as_str(), email, path)
+            }
+            None => gpapi::Gpapi::new(self.profile.as_str(), email),
+        }
+    }
 }
 
 pub(crate) fn resolve_device(source: DeviceSource<'_>) -> Result<ResolvedDevice> {
@@ -171,35 +180,30 @@ Build.ID=x
         assert_eq!(d.props_path.as_deref(), src.path().to_str());
         assert!(d._temp.is_none());
 
-        let _ = gpapi::Gpapi::from_device_properties_file(
-            d.profile.as_str(),
-            "user@example.com",
-            d.props_path.as_deref().unwrap(),
-        );
+        let _ = d.into_gpapi("user@example.com");
     }
 
     #[test]
     fn file_with_arch_writes_patched_temp_copy_and_drops_cleanly() {
         let src = write_temp_src(&format!("[dev]\n{VALID_SECTION_BODY}"));
-        let tmp_path = {
-            let d = resolve_device(DeviceSource::File {
-                path: src.path(),
-                section: "dev",
-                arch: Some(Arch::X86_64),
-            })
-            .unwrap();
+        let d = resolve_device(DeviceSource::File {
+            path: src.path(),
+            section: "dev",
+            arch: Some(Arch::X86_64),
+        })
+        .unwrap();
 
-            let tmp = PathBuf::from(d.props_path.as_deref().unwrap());
-            assert_eq!(d._temp.as_ref().map(TempFile::path), Some(tmp.as_path()));
-            let written = fs::read_to_string(&tmp).unwrap();
-            assert!(written.contains("Platforms=x86_64,x86"));
-            assert!(!written.contains("arm64-v8a"));
+        let tmp = PathBuf::from(d.props_path.as_deref().unwrap());
+        assert_eq!(d._temp.as_ref().map(TempFile::path), Some(tmp.as_path()));
+        let written = fs::read_to_string(&tmp).unwrap();
+        assert!(written.contains("Platforms=x86_64,x86"));
+        assert!(!written.contains("arm64-v8a"));
 
-            let original = fs::read_to_string(src.path()).unwrap();
-            assert!(original.contains("Platforms=arm64-v8a"));
-            tmp
-        };
-        assert!(!tmp_path.exists());
+        let original = fs::read_to_string(src.path()).unwrap();
+        assert!(original.contains("Platforms=arm64-v8a"));
+
+        let _ = d.into_gpapi("user@example.com");
+        assert!(!tmp.exists());
     }
 
     #[test]

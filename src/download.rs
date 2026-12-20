@@ -106,21 +106,13 @@ impl Client {
 
     /// Validates the device profile, fetches dispenser credentials, and logs in to Google Play.
     pub async fn login_public(&self, source: DeviceSource<'_>) -> Result<Session> {
-        // Validate device configuration before spending a dispenser request.
         let device = resolve_device(source)?;
         let auth = self.fetch_dispenser_auth().await?;
         self.login_resolved(device, auth).await
     }
 
     async fn login_resolved(&self, device: ResolvedDevice, auth: DispenserAuth) -> Result<Session> {
-        let mut api = match device.props_path.as_deref() {
-            Some(path) => {
-                Gpapi::from_device_properties_file(device.profile.as_str(), &auth.email, path)
-            }
-            None => Gpapi::new(device.profile.as_str(), &auth.email),
-        };
-        // Delete any patched temporary properties file as soon as gpapi finishes reading it.
-        drop(device);
+        let mut api = device.into_gpapi(&auth.email);
 
         if let Some(locale) = &self.config.locale {
             api.set_locale(locale);
@@ -632,7 +624,6 @@ mod tests {
                 Some(body.len() as u64)
             )
         );
-        // No leftover .part files.
         let entries: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -652,7 +643,6 @@ mod tests {
 
         let base = spawn_raw_server(vec![
             b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
-            // Truncated response: claims 100 bytes, sends only 4 before closing.
             b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npart".to_vec(),
             ok_resp,
         ])
@@ -689,7 +679,6 @@ mod tests {
         assert!(matches!(err, Error::Http(_) | Error::Io(_)));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 
-        // Immediate retry succeeds cleanly with overwrite = false.
         stream_to_file(
             &client,
             &url,

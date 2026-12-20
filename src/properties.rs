@@ -37,7 +37,6 @@ const INT_KEYS: &[&str] = &[
 
 const BOOL_KEYS: &[&str] = &["hashardkeyboard", "hasfivewaynavigation"];
 
-/// RAII temporary file created exclusively (`create_new`) and removed on drop.
 #[derive(Debug)]
 pub(crate) struct TempFile {
     path: PathBuf,
@@ -84,12 +83,14 @@ impl TempFile {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut file: File = opts.open(&path)?;
-        // Bind guard before writing so Drop removes the file on partial write failure.
-        let temp = Self { path };
+        let file = opts.open(&path)?;
+        Self { path }.write_all(file, contents)
+    }
+
+    fn write_all(self, mut file: File, contents: &[u8]) -> io::Result<Self> {
         file.write_all(contents)?;
         file.flush()?;
-        Ok(temp)
+        Ok(self)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -222,7 +223,6 @@ pub(crate) fn validate_device_properties(text: &str, section: &str) -> Result<()
     Ok(())
 }
 
-/// Returns the text with only the target section's Platforms line replaced.
 pub(crate) fn patch_platforms(text: &str, section: &str, arch: Arch) -> Result<String> {
     let target = section.trim().to_lowercase();
     if target.is_empty() {

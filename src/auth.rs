@@ -298,7 +298,6 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::DispenserResponse(_)));
 
-        // Also verify streaming cap when Content-Length is absent.
         let mut streamed = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
         streamed.extend_from_slice(&body);
         let url = spawn_http_once(streamed).await;
@@ -326,7 +325,6 @@ mod tests {
         assert!(matches!(err, Error::Timeout("dispenser request")));
     }
 
-    /// Ignored by default because it calls the live public dispenser.
     #[tokio::test]
     #[ignore]
     async fn live_dispenser_returns_token() {
