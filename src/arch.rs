@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use anyhow::bail;
+use crate::error::Error;
 
 /// The native ABI to request from Google Play.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -38,16 +38,16 @@ impl fmt::Display for Arch {
 }
 
 impl FromStr for Arch {
-    type Err = anyhow::Error;
+    type Err = Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "x86_64" => Ok(Arch::X86_64),
             "arm64-v8a" => Ok(Arch::Arm64V8a),
             "armeabi-v7a" => Ok(Arch::ArmV7a),
-            other => bail!(
+            other => Err(Error::InvalidDevice(format!(
                 "unknown architecture '{other}', expected one of: x86_64, arm64-v8a, armeabi-v7a"
-            ),
+            ))),
         }
     }
 }
@@ -70,6 +70,9 @@ mod tests {
             assert_eq!(s, arch.as_str());
             assert_eq!(s.parse::<Arch>().unwrap(), arch);
         }
-        assert!("mips64".parse::<Arch>().is_err());
+        assert!(matches!(
+            "mips64".parse::<Arch>(),
+            Err(Error::InvalidDevice(_))
+        ));
     }
 }

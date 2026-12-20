@@ -1,6 +1,6 @@
-//! run with:
+//! Run with:
 //!   MIKO_E2E_PACKAGE=com.example.app cargo test --test e2e_arch -- --ignored --nocapture
-//! optional env vars:
+//! Optional env vars:
 //!   MIKO_E2E_DEVICE_FILE  device.properties path (enables the per-arch run)
 //!   MIKO_E2E_SECTION      section to use in that file (required with MIKO_E2E_DEVICE_FILE)
 //!   MIKO_E2E_PROFILE      builtin profile name when no file is given (default: px_9a)
@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
-use miko::{Arch, DeviceSource, download_apk};
+use miko::{Arch, Client, DeviceSource, DispenserAuth, DownloadOptions};
 
 const ARCHES: &[(Arch, &str)] = &[
     (Arch::X86_64, "x86_64"),
@@ -22,11 +22,16 @@ fn env_opt(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }
 
-#[test]
+#[tokio::test]
 #[ignore]
-fn downloads_app() {
+async fn downloads_app() {
     let package = env_opt("MIKO_E2E_PACKAGE").expect("set MIKO_E2E_PACKAGE to run the e2e test");
     let root = std::env::temp_dir().join(format!("miko-e2e-{}", std::process::id()));
+    let client = Client::new().expect("failed to build miko client");
+    let auth = client
+        .fetch_dispenser_auth()
+        .await
+        .expect("failed to fetch dispenser auth");
     let mut failures = Vec::new();
 
     match env_opt("MIKO_E2E_DEVICE_FILE") {
@@ -42,7 +47,8 @@ fn downloads_app() {
                     section: &section,
                     arch: Some(arch),
                 };
-                if let Err(msg) = run_case(&package, source, &out, Some(abi)) {
+                if let Err(msg) = run_case(&client, &auth, &package, source, &out, Some(abi)).await
+                {
                     failures.push(format!("{abi}: {msg}"));
                 }
             }
@@ -53,7 +59,9 @@ fn downloads_app() {
             let out = root.join(&profile);
             let source = DeviceSource::Builtin(&profile);
 
-            if let Err(msg) = run_case(&package, source, &out, expect.as_deref()) {
+            if let Err(msg) =
+                run_case(&client, &auth, &package, source, &out, expect.as_deref()).await
+            {
                 failures.push(format!("builtin {profile}: {msg}"));
             }
         }
@@ -72,7 +80,9 @@ fn downloads_app() {
     );
 }
 
-fn run_case(
+async fn run_case(
+    client: &Client,
+    auth: &DispenserAuth,
     package: &str,
     source: DeviceSource<'_>,
     out: &Path,
@@ -80,14 +90,17 @@ fn run_case(
 ) -> Result<(), String> {
     fs::create_dir_all(out).map_err(|e| format!("failed to create output dir: {e}"))?;
 
-    download_apk(package, source, out).map_err(|e| format!("download failed: {e:#}"))?;
+    let session = client
+        .login(source, auth.clone())
+        .await
+        .map_err(|e| format!("login failed: {e}"))?;
+    let written = session
+        .download(package, out, &DownloadOptions::default())
+        .await
+        .map_err(|e| format!("download failed: {e}"))?;
 
-    let abis = scan_abis(out)?;
+    let abis = scan_abis(&written)?;
     eprintln!("{}: native abis found: {:?}", out.display(), abis);
-
-    if abis.is_empty() {
-        return Ok(());
-    }
 
     match expect_abi {
         Some(want) if !abis.contains(want) => Err(format!(
@@ -97,14 +110,17 @@ fn run_case(
     }
 }
 
-fn scan_abis(out: &Path) -> Result<BTreeSet<String>, String> {
-    let apks = find_apks(out).map_err(|e| format!("failed to scan output dir: {e}"))?;
+fn scan_abis(files: &[PathBuf]) -> Result<BTreeSet<String>, String> {
+    let apks: Vec<&PathBuf> = files
+        .iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "apk"))
+        .collect();
     if apks.is_empty() {
         return Err("no .apk files were written".to_string());
     }
 
     let mut abis = BTreeSet::new();
-    for apk in &apks {
+    for apk in apks {
         let file = File::open(apk).map_err(|e| format!("{}: {e}", apk.display()))?;
         let zip = zip::ZipArchive::new(file)
             .map_err(|e| format!("{} is not a valid zip: {e}", apk.display()))?;
@@ -119,17 +135,4 @@ fn scan_abis(out: &Path) -> Result<BTreeSet<String>, String> {
         }
     }
     Ok(abis)
-}
-
-fn find_apks(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut found = Vec::new();
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_dir() {
-            found.extend(find_apks(&path)?);
-        } else if path.extension().is_some_and(|ext| ext == "apk") {
-            found.push(path);
-        }
-    }
-    Ok(found)
 }

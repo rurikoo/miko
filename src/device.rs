@@ -1,8 +1,7 @@
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-
 use crate::arch::Arch;
+use crate::error::{Error, Result};
 use crate::properties::{TempFile, patch_platforms, validate_device_properties};
 
 /// Built-in device profiles compiled into the pinned `gpapi` revision.
@@ -57,7 +56,9 @@ pub(crate) fn resolve_device(source: DeviceSource<'_>) -> Result<ResolvedDevice>
     match source {
         DeviceSource::Builtin(name) => {
             if !BUILTIN_PROFILES.contains(&name) {
-                bail!("unknown built-in device profile '{name}'");
+                return Err(Error::InvalidDevice(format!(
+                    "unknown built-in device profile '{name}'"
+                )));
             }
             Ok(ResolvedDevice {
                 profile: name.to_string(),
@@ -71,13 +72,17 @@ pub(crate) fn resolve_device(source: DeviceSource<'_>) -> Result<ResolvedDevice>
             arch,
         } => {
             let path_utf8 = path.to_str().ok_or_else(|| {
-                anyhow::anyhow!(
+                Error::InvalidDevice(format!(
                     "device properties path is not valid UTF-8: {}",
                     path.display()
-                )
+                ))
             })?;
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("failed to read device properties {}", path.display()))?;
+            let text = std::fs::read_to_string(path).map_err(|e| {
+                Error::InvalidDevice(format!(
+                    "failed to read device properties {}: {e}",
+                    path.display()
+                ))
+            })?;
             validate_device_properties(&text, section)?;
 
             // gpapi uses configparser::Ini::new(), which stores section names in lowercase.
@@ -95,10 +100,10 @@ pub(crate) fn resolve_device(source: DeviceSource<'_>) -> Result<ResolvedDevice>
                         .path()
                         .to_str()
                         .ok_or_else(|| {
-                            anyhow::anyhow!(
+                            Error::InvalidDevice(format!(
                                 "temporary properties path is not valid UTF-8: {}",
                                 tmp.path().display()
-                            )
+                            ))
                         })?
                         .to_owned();
                     Ok(ResolvedDevice {
@@ -148,10 +153,9 @@ Build.ID=x
 
     #[test]
     fn unknown_builtin_is_rejected_before_network() {
-        let err = resolve_device(DeviceSource::Builtin("not_a_real_device"))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown built-in device profile"));
+        let err = resolve_device(DeviceSource::Builtin("not_a_real_device")).unwrap_err();
+        assert!(matches!(err, Error::InvalidDevice(_)));
+        assert!(err.to_string().contains("unknown built-in device profile"));
     }
 
     #[test]
@@ -228,8 +232,8 @@ Build.ID=x
             section: "default",
             arch: None,
         })
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("UTF-8"));
+        .unwrap_err();
+        assert!(matches!(err, Error::InvalidDevice(_)));
+        assert!(err.to_string().contains("UTF-8"));
     }
 }

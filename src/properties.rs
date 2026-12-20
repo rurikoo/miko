@@ -6,9 +6,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{Context, Result, bail};
-
 use crate::arch::Arch;
+use crate::error::{Error, Result};
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_TEMP_ATTEMPTS: usize = 32;
@@ -46,13 +45,12 @@ pub(crate) struct TempFile {
 
 impl TempFile {
     pub(crate) fn write_properties(contents: &str) -> Result<Self> {
-        Self::write_in(
+        Ok(Self::write_in(
             &std::env::temp_dir(),
             "miko-device",
             "properties",
             contents.as_bytes(),
-        )
-        .context("failed to write temporary device properties")
+        )?)
     }
 
     pub(crate) fn write_in(
@@ -105,9 +103,9 @@ impl Drop for TempFile {
     }
 }
 
-fn random_u64() -> u64 {
+pub(crate) fn random_u64() -> u64 {
     let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u64(TEMP_COUNTER.load(Ordering::Relaxed));
+    hasher.write_u64(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed));
     hasher.finish()
 }
 
@@ -120,7 +118,9 @@ fn strip_inline_comment(line: &str) -> &str {
 
 fn parse_section_header(trimmed: &str, line_no: usize) -> Result<String> {
     let Some(end) = trimmed.rfind(']') else {
-        bail!("unclosed section header at line {line_no}");
+        return Err(Error::InvalidDevice(format!(
+            "unclosed section header at line {line_no}"
+        )));
     };
     Ok(trimmed[1..end].trim().to_lowercase())
 }
@@ -157,7 +157,9 @@ pub(crate) fn validate_device_properties(text: &str, section: &str) -> Result<()
         if let Some(delim) = trimmed.find(['=', ':']) {
             let key = trimmed[..delim].trim();
             if key.is_empty() {
-                bail!("empty property key at line {line_no}");
+                return Err(Error::InvalidDevice(format!(
+                    "empty property key at line {line_no}"
+                )));
             }
             let val = trimmed[delim + 1..].trim().to_string();
             map.insert(key.to_lowercase(), Some(val));
@@ -168,24 +170,32 @@ pub(crate) fn validate_device_properties(text: &str, section: &str) -> Result<()
 
     let target = section.trim().to_lowercase();
     if target.is_empty() {
-        bail!("device properties section name cannot be empty");
+        return Err(Error::InvalidDevice(
+            "device properties section name cannot be empty".to_string(),
+        ));
     }
     let Some(target_map) = sections.get(&target) else {
-        bail!("section [{section}] not found in device properties");
+        return Err(Error::InvalidDevice(format!(
+            "section [{section}] not found in device properties"
+        )));
     };
 
     // gpapi::Gpapi::from_device_properties_file parses every section in the file.
     for (sec_name, map) in &sections {
         for &key in REQUIRED_PARSE_KEYS {
             if !matches!(map.get(key), Some(Some(_))) {
-                bail!("section [{sec_name}] missing required key '{key}'");
+                return Err(Error::InvalidDevice(format!(
+                    "section [{sec_name}] missing required key '{key}'"
+                )));
             }
         }
         for &key in INT_KEYS {
             if let Some(Some(val)) = map.get(key)
                 && val.parse::<i64>().is_err()
             {
-                bail!("section [{sec_name}] key '{key}' is not a valid integer");
+                return Err(Error::InvalidDevice(format!(
+                    "section [{sec_name}] key '{key}' is not a valid integer"
+                )));
             }
         }
         // configparser::Ini::getbool (called by gpapi) only accepts "true" or "false".
@@ -194,14 +204,18 @@ pub(crate) fn validate_device_properties(text: &str, section: &str) -> Result<()
                 && !val.eq_ignore_ascii_case("true")
                 && !val.eq_ignore_ascii_case("false")
             {
-                bail!("section [{sec_name}] key '{key}' must be 'true' or 'false'");
+                return Err(Error::InvalidDevice(format!(
+                    "section [{sec_name}] key '{key}' must be 'true' or 'false'"
+                )));
             }
         }
     }
 
     for &key in REQUIRED_TARGET_KEYS {
         if !matches!(target_map.get(key), Some(Some(v)) if !v.is_empty()) {
-            bail!("section [{section}] missing required key '{key}'");
+            return Err(Error::InvalidDevice(format!(
+                "section [{section}] missing required key '{key}'"
+            )));
         }
     }
 
@@ -212,7 +226,9 @@ pub(crate) fn validate_device_properties(text: &str, section: &str) -> Result<()
 pub(crate) fn patch_platforms(text: &str, section: &str, arch: Arch) -> Result<String> {
     let target = section.trim().to_lowercase();
     if target.is_empty() {
-        bail!("device properties section name cannot be empty");
+        return Err(Error::InvalidDevice(
+            "device properties section name cannot be empty".to_string(),
+        ));
     }
 
     let mut current = "default".to_string();
@@ -260,10 +276,14 @@ pub(crate) fn patch_platforms(text: &str, section: &str, arch: Arch) -> Result<S
     }
 
     if !found_section {
-        bail!("section [{section}] not found in device properties");
+        return Err(Error::InvalidDevice(format!(
+            "section [{section}] not found in device properties"
+        )));
     }
     if !found_platforms {
-        bail!("section [{section}] has no Platforms key to set the arch on");
+        return Err(Error::InvalidDevice(format!(
+            "section [{section}] has no Platforms key to set the arch on"
+        )));
     }
     Ok(out)
 }
@@ -272,7 +292,7 @@ pub(crate) fn patch_platforms(text: &str, section: &str, arch: Arch) -> Result<S
 mod tests {
     use super::*;
 
-    pub(crate) const MINIMAL_VALID_SECTION: &str = "\
+    const MINIMAL_VALID_SECTION: &str = "\
 Build.DEVICE=tegu
 Build.HARDWARE=tegu
 Build.PRODUCT=tegu
@@ -333,18 +353,16 @@ Build.ID = 1
 
     #[test]
     fn patch_errors_when_section_missing() {
-        let err = patch_platforms("[a]\nPlatforms=x\n", "nope", Arch::X86_64)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("section [nope] not found"));
+        let err = patch_platforms("[a]\nPlatforms=x\n", "nope", Arch::X86_64).unwrap_err();
+        assert!(matches!(err, Error::InvalidDevice(_)));
+        assert!(err.to_string().contains("section [nope] not found"));
     }
 
     #[test]
     fn patch_errors_when_no_platforms_line() {
-        let err = patch_platforms("[a]\nBuild.ID=1\n", "a", Arch::X86_64)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("has no Platforms"));
+        let err = patch_platforms("[a]\nBuild.ID=1\n", "a", Arch::X86_64).unwrap_err();
+        assert!(matches!(err, Error::InvalidDevice(_)));
+        assert!(err.to_string().contains("has no Platforms"));
     }
 
     #[test]
@@ -357,26 +375,34 @@ Build.ID = 1
     #[test]
     fn validate_rejects_missing_required_keys() {
         let bad = "[dev]\nBuild.DEVICE=x\nPlatforms=arm64-v8a\n";
-        let err = validate_device_properties(bad, "dev")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("missing required key"));
+        let err = validate_device_properties(bad, "dev").unwrap_err();
+        assert!(matches!(err, Error::InvalidDevice(_)));
+        assert!(err.to_string().contains("missing required key"));
     }
 
     #[test]
     fn validate_rejects_bad_int_and_bool() {
         let bad_int = MINIMAL_VALID_SECTION.replace("Screen.Density=420", "Screen.Density=nope");
-        assert!(validate_device_properties(&bad_int, "default").is_err());
+        assert!(matches!(
+            validate_device_properties(&bad_int, "default"),
+            Err(Error::InvalidDevice(_))
+        ));
 
         let bad_bool =
             MINIMAL_VALID_SECTION.replace("HasHardKeyboard=false", "HasHardKeyboard=yes");
-        assert!(validate_device_properties(&bad_bool, "default").is_err());
+        assert!(matches!(
+            validate_device_properties(&bad_bool, "default"),
+            Err(Error::InvalidDevice(_))
+        ));
     }
 
     #[test]
     fn validate_rejects_unclosed_section_header() {
         let bad = format!("[broken\n{MINIMAL_VALID_SECTION}");
-        assert!(validate_device_properties(&bad, "broken").is_err());
+        assert!(matches!(
+            validate_device_properties(&bad, "broken"),
+            Err(Error::InvalidDevice(_))
+        ));
     }
 
     #[test]
