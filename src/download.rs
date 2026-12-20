@@ -270,6 +270,16 @@ fn collect_download_files(
     Ok(files)
 }
 
+struct StagedFile {
+    final_path: PathBuf,
+    part: PartFileGuard,
+}
+
+struct PublishedFile {
+    final_path: PathBuf,
+    backup: Option<PartFileGuard>,
+}
+
 async fn download_files<F>(
     http: &reqwest::Client,
     package: &str,
@@ -290,20 +300,21 @@ where
 
     let mut created_dir = false;
     if multi {
-        if target_dir.exists() {
-            if !overwrite || !target_dir.is_dir() {
-                return Err(Error::AlreadyExists(target_dir));
+        match tokio::fs::create_dir(&target_dir).await {
+            Ok(()) => created_dir = true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !overwrite || !target_dir.is_dir() {
+                    return Err(Error::AlreadyExists(target_dir));
+                }
             }
-        } else {
-            tokio::fs::create_dir(&target_dir).await?;
-            created_dir = true;
+            Err(e) => return Err(Error::Io(e)),
         }
     }
 
     if !overwrite {
         for (filename, _) in files {
             let final_path = target_dir.join(filename);
-            if final_path.exists() {
+            if tokio::fs::symlink_metadata(&final_path).await.is_ok() {
                 if created_dir {
                     let _ = tokio::fs::remove_dir_all(&target_dir).await;
                 }
@@ -312,10 +323,10 @@ where
         }
     }
 
-    let mut written = Vec::with_capacity(files.len());
+    let mut staged = Vec::with_capacity(files.len());
     for (filename, url) in files {
         let final_path = target_dir.join(filename);
-        if let Err(err) = stream_to_file(
+        match stream_to_part_file(
             http,
             url,
             filename,
@@ -325,18 +336,75 @@ where
         )
         .await
         {
-            for path in &written {
-                let _ = tokio::fs::remove_file(path).await;
+            Ok(part) => staged.push(StagedFile { final_path, part }),
+            Err(err) => {
+                drop(staged);
+                if created_dir {
+                    let _ = tokio::fs::remove_dir_all(&target_dir).await;
+                }
+                return Err(err);
             }
-            if created_dir {
-                let _ = tokio::fs::remove_dir_all(&target_dir).await;
+        }
+    }
+
+    let keep_backups = overwrite && multi && !created_dir;
+    let mut published = Vec::with_capacity(staged.len());
+    for item in staged {
+        let backup = if keep_backups {
+            match backup_existing_file(&item.final_path).await {
+                Ok(backup) => backup,
+                Err(err) => {
+                    rollback_published(published, created_dir, &target_dir).await;
+                    return Err(Error::Io(err));
+                }
             }
+        } else {
+            None
+        };
+
+        if let Err(err) = publish_part_file(item.part, &item.final_path, overwrite).await {
+            drop(backup);
+            rollback_published(published, created_dir, &target_dir).await;
             return Err(err);
         }
-        written.push(final_path);
+
+        published.push(PublishedFile {
+            final_path: item.final_path,
+            backup,
+        });
+    }
+
+    let mut written = Vec::with_capacity(published.len());
+    for mut item in published {
+        if let Some(mut backup) = item.backup.take()
+            && let Some(path) = backup.path()
+        {
+            let _ = tokio::fs::remove_file(path).await;
+            backup.disarm();
+        }
+        written.push(item.final_path);
     }
 
     Ok(written)
+}
+
+async fn rollback_published(published: Vec<PublishedFile>, created_dir: bool, target_dir: &Path) {
+    for mut item in published.into_iter().rev() {
+        if let Some(mut backup) = item.backup.take() {
+            if let Some(backup_path) = backup.path()
+                && tokio::fs::rename(backup_path, &item.final_path)
+                    .await
+                    .is_ok()
+            {
+                backup.disarm();
+            }
+        } else {
+            let _ = tokio::fs::remove_file(&item.final_path).await;
+        }
+    }
+    if created_dir {
+        let _ = tokio::fs::remove_dir_all(target_dir).await;
+    }
 }
 
 struct PartFileGuard {
@@ -346,6 +414,10 @@ struct PartFileGuard {
 impl PartFileGuard {
     fn new(path: PathBuf) -> Self {
         Self { path: Some(path) }
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn disarm(&mut self) {
@@ -361,18 +433,21 @@ impl Drop for PartFileGuard {
     }
 }
 
-async fn create_part_file(final_path: &Path) -> io::Result<(tokio::fs::File, PathBuf)> {
+fn unique_sibling_path(final_path: &Path, suffix: &str) -> PathBuf {
     let dir = final_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = final_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("download");
     let pid = std::process::id();
+    let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let rand = random_u64();
+    dir.join(format!(".{stem}.{pid}-{seq}-{rand:08x}.{suffix}"))
+}
 
+async fn create_part_file(final_path: &Path) -> io::Result<(tokio::fs::File, PathBuf)> {
     for _ in 0..MAX_PART_ATTEMPTS {
-        let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let rand = random_u64();
-        let part_path = dir.join(format!(".{stem}.{pid}-{seq}-{rand:08x}.part"));
+        let part_path = unique_sibling_path(final_path, "part");
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         match opts.open(&part_path).await {
@@ -388,18 +463,35 @@ async fn create_part_file(final_path: &Path) -> io::Result<(tokio::fs::File, Pat
     ))
 }
 
-async fn stream_to_file<F>(
+async fn backup_existing_file(final_path: &Path) -> io::Result<Option<PartFileGuard>> {
+    for _ in 0..MAX_PART_ATTEMPTS {
+        let backup_path = unique_sibling_path(final_path, "bak");
+        match tokio::fs::hard_link(final_path, &backup_path).await {
+            Ok(()) => return Ok(Some(PartFileGuard::new(backup_path))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to allocate unique backup file",
+    ))
+}
+
+async fn stream_to_part_file<F>(
     http: &reqwest::Client,
     url: &str,
     label: &str,
     final_path: &Path,
     overwrite: bool,
     on_progress: &mut F,
-) -> Result<()>
+) -> Result<PartFileGuard>
 where
     F: FnMut(&str, u64, Option<u64>),
 {
-    if !overwrite && final_path.exists() {
+    if !overwrite && tokio::fs::symlink_metadata(final_path).await.is_ok() {
         return Err(Error::AlreadyExists(final_path.to_path_buf()));
     }
 
@@ -412,7 +504,7 @@ where
     let total = resp.content_length();
 
     let (file, part_path) = create_part_file(final_path).await?;
-    let mut guard = PartFileGuard::new(part_path.clone());
+    let guard = PartFileGuard::new(part_path);
     let mut writer = BufWriter::with_capacity(DOWNLOAD_BUFFER_BYTES, file);
     let mut downloaded: u64 = 0;
 
@@ -436,13 +528,52 @@ where
     file.sync_data().await?;
     drop(file);
 
-    if !overwrite && final_path.exists() {
-        return Err(Error::AlreadyExists(final_path.to_path_buf()));
+    Ok(guard)
+}
+
+async fn publish_part_file(
+    mut guard: PartFileGuard,
+    final_path: &Path,
+    overwrite: bool,
+) -> Result<()> {
+    let part_path = guard
+        .path()
+        .ok_or_else(|| Error::Io(io::Error::other("part file guard already disarmed")))?
+        .to_path_buf();
+
+    if overwrite {
+        tokio::fs::rename(&part_path, final_path).await?;
+        guard.disarm();
+        return Ok(());
     }
 
-    tokio::fs::rename(&part_path, final_path).await?;
-    guard.disarm();
-    Ok(())
+    match tokio::fs::hard_link(&part_path, final_path).await {
+        Ok(()) => {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            guard.disarm();
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            Err(Error::AlreadyExists(final_path.to_path_buf()))
+        }
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+#[cfg(test)]
+async fn stream_to_file<F>(
+    http: &reqwest::Client,
+    url: &str,
+    label: &str,
+    final_path: &Path,
+    overwrite: bool,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&str, u64, Option<u64>),
+{
+    let guard = stream_to_part_file(http, url, label, final_path, overwrite, on_progress).await?;
+    publish_part_file(guard, final_path, overwrite).await
 }
 
 fn map_download_reqwest_error(err: reqwest::Error) -> Error {
@@ -763,6 +894,143 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, Error::Http(_)));
         assert!(!dir.path().join("com.example").exists());
+    }
+
+    #[tokio::test]
+    async fn download_files_preserves_existing_files_when_overwrite_download_fails() {
+        let base = spawn_raw_server(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nnew-split".to_vec(),
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ])
+        .await;
+
+        let dir = TempDirGuard::new("overwrite-rollback");
+        let pkg_dir = dir.path().join("com.example");
+        std::fs::create_dir(&pkg_dir).unwrap();
+        let split_path = pkg_dir.join("com.example.split1.apk");
+        let main_path = pkg_dir.join("com.example.apk");
+        std::fs::write(&split_path, b"old-split").unwrap();
+        std::fs::write(&main_path, b"old-main").unwrap();
+
+        let client = reqwest::Client::new();
+        let files = vec![
+            ("com.example.split1.apk".to_string(), format!("{base}/1")),
+            ("com.example.apk".to_string(), format!("{base}/2")),
+        ];
+
+        let err = download_files(
+            &client,
+            "com.example",
+            dir.path(),
+            true,
+            &files,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Http(_)));
+        assert_eq!(std::fs::read(&split_path).unwrap(), b"old-split");
+        assert_eq!(std::fs::read(&main_path).unwrap(), b"old-main");
+        assert_eq!(std::fs::read_dir(&pkg_dir).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn download_files_restores_overwritten_files_when_publish_fails() {
+        let base = spawn_raw_server(vec![
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nnew-split".to_vec(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nnew-main".to_vec(),
+        ])
+        .await;
+
+        let dir = TempDirGuard::new("overwrite-publish-rollback");
+        let pkg_dir = dir.path().join("com.example");
+        std::fs::create_dir(&pkg_dir).unwrap();
+        let split_path = pkg_dir.join("com.example.split1.apk");
+        let blocking_main_dir = pkg_dir.join("com.example.apk");
+        std::fs::write(&split_path, b"old-split").unwrap();
+        std::fs::create_dir(&blocking_main_dir).unwrap();
+
+        let client = reqwest::Client::new();
+        let files = vec![
+            ("com.example.split1.apk".to_string(), format!("{base}/1")),
+            ("com.example.apk".to_string(), format!("{base}/2")),
+        ];
+
+        let err = download_files(
+            &client,
+            "com.example",
+            dir.path(),
+            true,
+            &files,
+            |_, _, _| {},
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        assert_eq!(std::fs::read(&split_path).unwrap(), b"old-split");
+        assert!(blocking_main_dir.is_dir());
+        assert_eq!(std::fs::read_dir(&pkg_dir).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn publish_part_file_no_replace_rejects_existing_destination() {
+        let dir = TempDirGuard::new("no-replace");
+        let final_path = dir.path().join("app.apk");
+        let (mut file, part_path) = create_part_file(&final_path).await.unwrap();
+        file.write_all(b"second").await.unwrap();
+        file.flush().await.unwrap();
+        drop(file);
+
+        std::fs::write(&final_path, b"first").unwrap();
+
+        let err = publish_part_file(PartFileGuard::new(part_path), &final_path, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::AlreadyExists(ref p) if p == &final_path));
+        assert_eq!(std::fs::read(&final_path).unwrap(), b"first");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_no_overwrite_downloads_publish_at_most_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await;
+            let _ = s2.read(&mut buf).await;
+            let _ = s1
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst")
+                .await;
+            let _ = s2
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond")
+                .await;
+            let _ = s1.shutdown().await;
+            let _ = s2.shutdown().await;
+        });
+
+        let dir = TempDirGuard::new("concurrent-no-overwrite");
+        let final_path = dir.path().join("app.apk");
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/app.apk");
+
+        let mut p1 = |_: &str, _: u64, _: Option<u64>| {};
+        let mut p2 = |_: &str, _: u64, _: Option<u64>| {};
+        let (r1, r2) = tokio::join!(
+            stream_to_file(&client, &url, "app.apk", &final_path, false, &mut p1),
+            stream_to_file(&client, &url, "app.apk", &final_path, false, &mut p2),
+        );
+
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        let exists_count = usize::from(matches!(r1, Err(Error::AlreadyExists(_))))
+            + usize::from(matches!(r2, Err(Error::AlreadyExists(_))));
+        assert_eq!(ok_count, 1);
+        assert_eq!(exists_count, 1);
+        let content = std::fs::read(&final_path).unwrap();
+        assert!(content == b"first" || content == b"second");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[tokio::test]
