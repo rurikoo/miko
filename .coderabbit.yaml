@@ -1,0 +1,42 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+early_access: false
+
+reviews:
+  profile: "chill"
+  collapse_walkthrough: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  slop_detection:
+    enabled: true
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_usernames:
+      - "renovate[bot]"
+      - "dependabot[bot]"
+      - "github-actions[bot]"
+  path_filters:
+    - "!Cargo.lock"
+    - "!flake.lock"
+    - "!third_party/**"
+    - "!**/*.pb.rs"
+  path_instructions:
+    - path: "**/*.rs"
+      instructions: |
+        Prioritize correctness, memory safety around unsafe/FFI/JNI boundaries,
+        error handling, and concurrency bugs. Skip style nitpicks covered by
+        rustfmt and clippy.
+    - path: "**/*.{c,cc,cpp,h,hpp}"
+      instructions: |
+        Focus on undefined behavior, ownership/lifetimes, locking, bounds checks,
+        and ABI compatibility with Rust FFI callers.
+    - path: ".github/workflows/*.yml"
+      instructions: |
+        Check minimal GITHUB_TOKEN permissions, full-SHA action pinning, and
+        expression injection safety.
+
+chat:
+  art: false
+  auto_reply: true

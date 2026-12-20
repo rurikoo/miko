@@ -1,0 +1,15 @@
+name: Conventional Commits
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: cc-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-title:
+    uses: rurikoo/.github/.github/workflows/reusable-cc.yml@34ccce5b12842356e48e735a6abd95bcf685e18d # v1.0.0
