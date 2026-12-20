@@ -66,7 +66,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
-        run: rustup component add rustfmt
+        run: rustup show
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -83,10 +83,10 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev cmake
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
 
       - name: Install Rust toolchain
-        run: rustup component add clippy
+        run: rustup show
 
       - name: Cache dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -98,8 +98,12 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -109,7 +113,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev cmake
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
 
       - name: Install Rust toolchain
         run: rustup show
@@ -118,6 +122,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: miko-cargo
+          key: ${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run unit and integration tests
@@ -127,8 +132,12 @@ jobs:
         run: cargo test --doc
 
   build:
-    name: Build
-    runs-on: ubuntu-latest
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -138,7 +147,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev cmake
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
 
       - name: Install Rust toolchain
         run: rustup show
@@ -147,6 +156,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: miko-cargo
+          key: ${{ matrix.os }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build library

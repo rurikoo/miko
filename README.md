@@ -2,18 +2,17 @@
   <img src=".github/assets/miko.webp" height="42" align="bottom" /> miko
 </h1>
 
-A library for using Google Play via Aurora Store's dispenser
+An async Rust library for downloading Android APKs from Google Play through Aurora Store's token dispenser.
 
-## Getting Started
+## Getting started
 
-Add Miko to your `Cargo.toml`:
+Add `miko` and `tokio` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
 miko = { git = "https://github.com/rurikoo/miko" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
-
-If you use the examples below as written, also add `anyhow` to your project.
 
 ### Downloading an APK
 
@@ -21,14 +20,15 @@ If you use the examples below as written, also add `anyhow` to your project.
 use std::path::Path;
 use miko::{DeviceSource, download_apk};
 
-fn main() -> anyhow::Result<()> {
-    // a device profile built into gpapi
-    download_apk(
+#[tokio::main]
+async fn main() -> miko::Result<()> {
+    let files = download_apk(
         "com.example.app",
         DeviceSource::Builtin("px_9a"),
-        None,
         Path::new("/tmp/out"),
-    )?;
+    )
+    .await?;
+    println!("wrote {} files", files.len());
     Ok(())
 }
 ```
@@ -41,20 +41,56 @@ Available arches:
 - `Arch::Arm64V8a`
 - `Arch::ArmV7a`
 
-Built-in profiles have fixed ABIs, so `arch` only works with a device file. Pass a `device.properties` section and the arch you want:
+Built-in profiles have fixed ABIs, so `arch` is a field on `DeviceSource::File`. Pass a `device.properties` path, the section name, and the arch you want:
 
 ```rust
+use std::path::Path;
 use miko::{Arch, DeviceSource, download_apk};
 
-download_apk(
-    "com.example.app",
-    DeviceSource::File {
-        path: Path::new("/path/to/device.properties"),
-        section: "px_9a",
-    },
-    Some(Arch::X86_64),
-    Path::new("/tmp/out"),
-)?;
+#[tokio::main]
+async fn main() -> miko::Result<()> {
+    download_apk(
+        "com.example.app",
+        DeviceSource::File {
+            path: Path::new("/path/to/device.properties"),
+            section: "px_9a",
+            arch: Some(Arch::X86_64),
+        },
+        Path::new("/tmp/out"),
+    )
+    .await?;
+    Ok(())
+}
+```
+
+### Reusing a session
+
+Use `Client` and `Session` to reuse one dispenser token and Google Play login across multiple packages:
+
+```rust
+use std::path::Path;
+use miko::{Arch, Client, DeviceSource, DownloadOptions};
+
+#[tokio::main]
+async fn main() -> miko::Result<()> {
+    let client = Client::new()?;
+    let session = client
+        .login_public(DeviceSource::File {
+            path: Path::new("/path/to/device.properties"),
+            section: "px_9a",
+            arch: Some(Arch::Arm64V8a),
+        })
+        .await?;
+
+    let options = DownloadOptions::default();
+    session
+        .download("com.example.one", Path::new("/tmp/out"), &options)
+        .await?;
+    session
+        .download("com.example.two", Path::new("/tmp/out"), &options)
+        .await?;
+    Ok(())
+}
 ```
 
 ## License

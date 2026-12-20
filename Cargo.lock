@@ -557,7 +557,7 @@ dependencies = [
 [[package]]
 name = "gpapi"
 version = "6.1.0"
-source = "git+https://github.com/rurikoo/gplay#be71247859ba381b593679af31f8955f1b4533df"
+source = "git+https://github.com/rurikoo/gplay?rev=e2bcff56f6b05e56aa70658039b5203e1059a13b#e2bcff56f6b05e56aa70658039b5203e1059a13b"
 dependencies = [
  "bytes",
  "configparser",
@@ -1029,7 +1029,6 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 name = "miko"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "gpapi",
  "reqwest",
  "serde",
@@ -1455,7 +1454,6 @@ dependencies = [
  "base64",
  "bytes",
  "encoding_rs",
- "futures-channel",
  "futures-core",
  "futures-util",
  "h2",
@@ -1476,8 +1474,6 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
- "serde",
- "serde_json",
  "sync_wrapper",
  "tokio",
  "tokio-native-tls",
