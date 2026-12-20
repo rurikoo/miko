@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   zizmor:
-    uses: rurikoo/.github/.github/workflows/reusable-zizmor.yml@e3f76436badde74386835feb3210292b12ec3a3d # main
+    uses: rurikoo/.github/.github/workflows/reusable-zizmor.yml@34ccce5b12842356e48e735a6abd95bcf685e18d # v1.0.0
     permissions:
       contents: read
       security-events: write
